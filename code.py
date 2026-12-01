@@ -93,7 +93,23 @@ def check_tunables():
     check_bytes(ENCRYPTION_KEY, 16, mandatory=False)
 
 
-# pylint: disable=too-many-locals,too-many-statements
+def rfm69_init(spi, cs, reset):
+    """
+    initialize RFM69
+    """
+    logger = logging.getLogger("")
+
+    rfm69 = adafruit_rfm69.RFM69(spi, cs, reset, 433)  # Europe
+
+    encryption_key = secrets.get(ENCRYPTION_KEY)
+    if encryption_key:
+        logger.debug("Setting encryption key")
+        rfm69.encryption_key = encryption_key
+
+    return rfm69
+
+
+# pylint: disable=too-many-locals,too-many-statements,too-many-branches
 def main():
     """
     main loop: collect messages via radio, decode and publish to MQTT
@@ -120,12 +136,7 @@ def main():
         board.SCK, MOSI=board.MOSI, MISO=board.MISO  # pylint: disable=no-member
     )
 
-    rfm69 = adafruit_rfm69.RFM69(spi, cs, reset, 433)  # Europe
-
-    encryption_key = secrets.get(ENCRYPTION_KEY)
-    if encryption_key:
-        logger.debug("Setting encryption key")
-        rfm69.encryption_key = encryption_key
+    rfm69 = rfm69_init(spi, cs, reset)
 
     mqtt_client = get_mqtt_client()
 
@@ -144,9 +155,15 @@ def main():
     packet_state = BinaryState()
     packet_state.update("none")
 
+    radio_state = BinaryState()
+    radio_state.update("ok")
+
     # Assumes tight loop below. The value is approximate. If there is high frequency of packets
     # (i.e. more frequent than this delay), the blinking will degrade into solid light.
     pixel_blink_delay = 300  # in milliseconds
+
+    # Save the driver's quantized frequency to avoid comparing it with exactly 433.
+    correct_radio_frequency = rfm69.frequency_mhz
 
     # Wait to receive packets.  Note that this library can't receive data at a fast
     # rate, in fact it can only receive and process one 60 byte packet at a time.
@@ -157,6 +174,35 @@ def main():
         watchdog.feed()
 
         mqtt_client.loop(0.1)
+
+        #
+        # Sometimes the RFM69 chip gets crazy^Wreset and loses all the
+        # configuration from initialization. Work around this issue by
+        # reinitializing. Check once a minute.
+        #
+        if radio_state.update("ok") >= 60_000:
+            current_frequency = rfm69.frequency_mhz
+            logger.debug("Checking rfm69 frequency")
+            if current_frequency != correct_radio_frequency:
+                radio_state.update("ko")
+                logger.warning(
+                    # CircuitPython cannot do multiple f-strings at once.
+                    # pylint: disable=consider-using-f-string
+                    "RFM69 frequency changed from {} "
+                    "to {} MHz; reinitializing".format(
+                        correct_radio_frequency, current_frequency
+                    )
+                )
+                # Restore all radio settings, not just the frequency.
+                rfm69 = rfm69_init(spi, cs, reset)
+                if rfm69.frequency_mhz != correct_radio_frequency:
+                    raise RuntimeError(
+                        "RFM69 frequency not restored after reinitialization"
+                    )
+                logger.info("RFM69 reinitialized")
+                radio_state.update("ok")
+            else:
+                radio_state.reset()
 
         packet = rfm69.receive(timeout=0.1)
         if packet is None:
